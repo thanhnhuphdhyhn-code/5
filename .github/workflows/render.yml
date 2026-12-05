@@ -1,0 +1,132 @@
+# Renders the Minecraft TNT-bunker short (composition TntShort) in parallel chunks.
+# Upload only project.zip at the repo root (not unzipped). Every job unzips it first.
+# Mojang textures are NOT in the zip: each render job downloads the official 1.21.11 client jar and extracts them.
+# Output: 1080x1920, 30 fps, captions burned in, voice mixed in, one mp4 artifact "tnt-short".
+name: Render TNT short
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames: { description: "frames per parallel job (1536 total; min 77 so there are at most 20 jobs)", default: "77" }
+env:
+  MC_VERSION: "1.21.11"
+  PROJ: minecraft-tnt        # folder inside project.zip
+  COMP: TntShort
+  OUT_TOTAL: "1536"          # frames @30fps = 51.2 s
+  FPS: "30"
+  AUDIO: projects/tnt/voice.mp3
+  CAPS: projects/tnt/caps.ass
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { matrix: "${{ steps.m.outputs.matrix }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - id: m
+        working-directory: ${{ github.workspace }}
+        env: { CHUNK: "${{ inputs.chunk_frames }}" }
+        run: |
+          python3 - >>"$GITHUB_OUTPUT" <<'PY'
+          import json, math, os
+          t = int(os.environ["OUT_TOTAL"])
+          s = json.load(open(os.environ["PROJ"] + "/projects/tnt/shots.json"))
+          assert s["total"] == t, f"shots.json says {s['total']} frames, workflow says {t}"
+          c = max(int(os.environ.get("CHUNK") or 77), math.ceil(t / 20))
+          inc = [{"idx": i, "start": a, "end": min(a + c, t)} for i, a in enumerate(range(0, t, c))]
+          assert len(inc) <= 20
+          print("matrix=" + json.dumps({"include": inc}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pil python3-numpy
+      - name: npm install
+        working-directory: ${{ github.workspace }}/${{ env.PROJ }}
+        run: npm ci || npm install
+      - name: Official Mojang client jar -> textures (+ your skin pack)
+        working-directory: ${{ github.workspace }}/${{ env.PROJ }}
+        run: |
+          M=$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c "import sys,json;print([v['url'] for v in json.load(sys.stdin)['versions'] if v['id']=='$MC_VERSION'][0])")
+          J=$(curl -fsSL "$M" | python3 -c "import sys,json;print(json.load(sys.stdin)['downloads']['client']['url'])")
+          curl -fsSL "$J" -o "$RUNNER_TEMP/client.jar"
+          python3 -I tools/mc_extract.py --jar "$RUNNER_TEMP/client.jar" --pack skinpack
+      - name: Stage the sets and write the plan
+        working-directory: ${{ github.workspace }}/${{ env.PROJ }}
+        run: python3 scripts/tnt/build_tnt.py
+      - name: Browser
+        working-directory: ${{ github.workspace }}/${{ env.PROJ }}
+        run: npx remotion browser ensure
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }} (2 processes)
+        working-directory: ${{ github.workspace }}/${{ env.PROJ }}
+        env:
+          REMOTION_GL: swangle   # no GPU on GitHub runners: software WebGL (the setting tested locally)
+        run: |
+          mkdir -p out
+          pids=""
+          for k in 0 1; do node scripts/ci/render_frames.mjs $k 2 ${{ matrix.start }} ${{ matrix.end }} > out/log-$k.txt 2>&1 & pids="$pids $!"; done
+          bad=0
+          for p in $pids; do wait $p || bad=1; done
+          if [ $bad -ne 0 ]; then
+            echo "===== RENDER FAILED: key lines ====="
+            grep -h -n -E "FATAL|BROWSER|Error|error:|Uncaught|WebGL|Cannot|Failed" out/log-*.txt | grep -v -E "backdrop|differing memory" | head -40 | cut -c1-400
+            echo "===== first 30 lines of log-0 ====="; head -30 out/log-0.txt | cut -c1-300
+            exit 1
+          fi
+          cat out/log-*.txt | grep -E "^part" | tail -4
+          test "$(ls out/frames | wc -l)" -eq $(( ${{ matrix.end }} - ${{ matrix.start }} ))
+      - name: Encode chunk
+        working-directory: ${{ github.workspace }}/${{ env.PROJ }}
+        run: |
+          ffmpeg -y -v error -framerate $FPS -start_number ${{ matrix.start }} -i out/frames/f%05d.png \
+            -frames:v $(( ${{ matrix.end }} - ${{ matrix.start }} )) -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p -r $FPS chunk.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.idx }}
+          path: minecraft-tnt/chunk.mp4
+          retention-days: 3
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - uses: actions/download-artifact@v4
+        with:
+          path: minecraft-tnt/chunks
+          pattern: chunk-*
+      - name: Concat, captions, voice, frame check
+        working-directory: ${{ github.workspace }}/${{ env.PROJ }}
+        run: |
+          for d in $(ls chunks | sort -t- -k2 -n); do echo "file '$PWD/chunks/$d/chunk.mp4'"; done > list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy raw.mp4
+          DUR=$(python3 -c "print($OUT_TOTAL/$FPS)")
+          ffmpeg -y -v error -i raw.mp4 -i "$AUDIO" -vf "subtitles=$CAPS" -map 0:v -map 1:a \
+            -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -r $FPS -c:a aac -b:a 160k -t "$DUR" -movflags +faststart tnt-short.mp4
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 tnt-short.mp4)
+          echo "frames=$N expected=$OUT_TOTAL"
+          python3 -c "import sys; sys.exit(0 if int('$N')==int('$OUT_TOTAL') else 1)"
+          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate:format=duration -of default=nw=1 tnt-short.mp4
+          ls -l tnt-short.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tnt-short
+          path: minecraft-tnt/tnt-short.mp4
